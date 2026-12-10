@@ -345,3 +345,76 @@ def test_me_parses_user():
 
 def test_default_base_url_constant():
     assert CANVAS_BASE == "https://canvas.westlake.edu.cn/api/v1"
+
+
+# ----------------------------------------------------------------------
+# 统一认证 Cookie 会话 CSRF 与作业文件提交
+# ----------------------------------------------------------------------
+def test_cookie_session_attaches_unquoted_csrf_header(monkeypatch):
+    from types import SimpleNamespace
+
+    session = MagicMock()
+    session.cookies = [SimpleNamespace(name="_csrf_token", value="abc%2B123%2F%3D")]
+    monkeypatch.setattr(CanvasClient, "_iam_canvas_session", staticmethod(lambda: session))
+    monkeypatch.delenv(TOKEN_ENV_VAR, raising=False)
+    monkeypatch.setattr("westlake_survival.canvas.client.resolve_token", lambda _: None)
+
+    client = CanvasClient(token=None, base_url=BASE)
+    read_headers = client._auth_headers(mutating=False)
+    write_headers = client._auth_headers(mutating=True)
+    assert "X-CSRF-Token" not in read_headers
+    assert write_headers["Accept"] == "application/json"
+    assert write_headers["X-CSRF-Token"] == "abc+123/="
+    assert "Authorization" not in write_headers
+
+
+def test_submit_assignment_uploads_via_submission_endpoint_with_csrf(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    pdf = tmp_path / "hw.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+
+    session = MagicMock()
+    session.cookies = [SimpleNamespace(name="_csrf_token", value="tok%3D%3D")]
+    session.request.side_effect = [
+        FakeResponse(
+            200,
+            {
+                "id": 9895,
+                "name": "Assignment11",
+                "locked_for_user": False,
+                "submission_types": ["online_upload"],
+            },
+        ),
+        FakeResponse(
+            200,
+            {"upload_url": "https://upload.example/s3", "upload_params": {"key": "k"}},
+        ),
+        FakeResponse(
+            200,
+            {"id": 311012, "assignment_id": 9895, "workflow_state": "submitted"},
+        ),
+    ]
+    session.post.return_value = FakeResponse(
+        200, {"id": 216911, "display_name": "hw.pdf", "size": 9}
+    )
+    monkeypatch.setattr(CanvasClient, "_iam_canvas_session", staticmethod(lambda: session))
+    monkeypatch.setattr("westlake_survival.canvas.client.resolve_token", lambda _: None)
+
+    client = CanvasClient(token=None, base_url=BASE)
+    sub = client.submit_assignment(2355, 9895, file_paths=[pdf])
+
+    assert sub.workflow_state == "submitted"
+    assert session.request.call_count == 3
+    get_call, notify_call, submit_call = session.request.call_args_list
+    assert get_call.args[:2] == ("GET", f"{BASE}/courses/2355/assignments/9895")
+    assert notify_call.args[:2] == (
+        "POST",
+        f"{BASE}/courses/2355/assignments/9895/submissions/self/files",
+    )
+    assert notify_call.kwargs["headers"]["X-CSRF-Token"] == "tok=="
+    assert session.post.call_args.args[0] == "https://upload.example/s3"
+    assert "headers" not in session.post.call_args.kwargs
+    assert submit_call.args[:2] == ("POST", f"{BASE}/courses/2355/assignments/9895/submissions")
+    assert submit_call.kwargs["headers"]["X-CSRF-Token"] == "tok=="
+    assert ("submission[file_ids][]", "216911") in submit_call.kwargs["data"]

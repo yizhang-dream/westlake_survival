@@ -1192,17 +1192,32 @@ class CanvasClient:
         """
         return self._upload_file(f"/courses/{course_id}/files", Path(file_path))
 
-    def _upload_for_submission(self, course_id: int | str, file_path: Path) -> File:
-        """为提交作业上传文件：先课程文件区，被拒（401）时退回本人文件区。
+    def _upload_for_submission(
+        self,
+        course_id: int | str,
+        file_path: Path,
+        *,
+        assignment_id: int | str | None = None,
+    ) -> File:
+        """为提交作业上传文件。
 
-        Canvas 官方流程把提交文件传到课程文件区，但西湖实例对学生关闭了
-        该入口（HTTP 401 unauthorized）；本人文件区上传可用，且
-        ``POST submissions`` 引用本人文件 id 同样生效（提交时服务端会克隆
-        文件到提交记录），两条路最终效果一致。
+        提供 ``assignment_id`` 时优先走 Canvas 官方学生提交文件上传端点
+        ``/courses/:cid/assignments/:aid/submissions/self/files``（无需课程文件区
+        写权限，也不会把提交附件散落到个人根目录）；不支持或被拒时退回本人
+        文件区 ``/users/self/files``。未提供 ``assignment_id`` 时保留旧的课程
+        文件区→本人文件区回退路径。
         """
+        if assignment_id is not None:
+            try:
+                return self._upload_file(
+                    f"/courses/{course_id}/assignments/{assignment_id}/submissions/self/files",
+                    file_path,
+                )
+            except (AuthError, ActionError, NotFound):
+                return self._upload_file("/users/self/files", file_path)
         try:
             return self.upload_course_file(course_id, file_path)
-        except AuthError:
+        except (AuthError, ActionError):
             return self._upload_file("/users/self/files", file_path)
 
     def upload_user_file(
@@ -1398,7 +1413,10 @@ class CanvasClient:
             }
         pairs: list[tuple[str, str]] = [("submission[submission_type]", kind)]
         if kind == SUBMISSION_TYPE_UPLOAD:
-            uploaded = [self._upload_for_submission(course_id, path) for path in files]
+            uploaded = [
+                self._upload_for_submission(course_id, path, assignment_id=assignment_id)
+                for path in files
+            ]
             pairs.extend(
                 ("submission[file_ids][]", str(item.id)) for item in uploaded if item.id
             )
