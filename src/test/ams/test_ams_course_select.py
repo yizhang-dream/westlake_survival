@@ -51,3 +51,25 @@ def test_select_course_single_shot(monkeypatch):
 
 def test_resolve_numeric_lesson_is_local():
     assert ams.resolve_lesson(42)["id"] == 42
+
+
+def test_resolve_lesson_falls_through_unrelated_selected_pool(monkeypatch):
+    class Client:
+        def request(self, method, path, **kwargs):
+            if path == "/students":
+                return ["student-1"]
+            if path == "/open-turns/student-1":
+                return [{"id": 7, "allowEnter": True}]
+            if path == "/query-lesson/student-1/7":
+                return {"lessons": []}
+            if path == "/simplest-lessons/7":
+                return [{"id": 11, "lessonCode": "TARGET_0001"}]
+            raise AssertionError(f"unexpected request {method} {path}")
+
+    monkeypatch.setattr(
+        ams,
+        "selected_lessons",
+        lambda *args, **kwargs: [{"id": 99, "lessonCode": "UNRELATED_0001"}],
+    )
+    result = ams.resolve_lesson("TARGET_0001", 7, "student-1", _client=Client())
+    assert result["id"] == 11

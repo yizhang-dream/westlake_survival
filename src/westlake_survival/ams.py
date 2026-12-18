@@ -455,14 +455,18 @@ def resolve_lesson(
         json_body={"turnId": tid, "studentId": sid, "lessonNameOrCode": ref, "pageNo": 1, "pageSize": 50},
     ) or {}
     lessons = query.get("lessons", []) if isinstance(query, dict) else []
-    candidates = [item for item in lessons if isinstance(item, dict)]
-    if not candidates:
-        candidates = [item for item in selected_lessons(tid, sid, _client=client) if isinstance(item, dict)]
-    if not candidates:
-        candidates = [item for item in (client.request("GET", f"/simplest-lessons/{tid}") or []) if isinstance(item, dict)]
-    match = next((item for item in candidates if _lesson_matches(item, ref)), None)
-    if match is None and len(candidates) == 1:
-        match = candidates[0]
+    # Each endpoint can return a non-empty pool that does not contain ref.
+    # Match every pool before considering its contents as a fallback.
+    pools = [
+        [item for item in lessons if isinstance(item, dict)],
+        [item for item in selected_lessons(tid, sid, _client=client) if isinstance(item, dict)],
+        [item for item in (client.request("GET", f"/simplest-lessons/{tid}") or []) if isinstance(item, dict)],
+    ]
+    match = next((item for pool in pools for item in pool if _lesson_matches(item, ref)), None)
+    if match is None:
+        non_empty = next((pool for pool in pools if pool), [])
+        if len(non_empty) == 1:
+            match = non_empty[0]
     if match is None:
         raise WestlakeError(f"未找到课程节次 {ref}")
     result = dict(match)
