@@ -1,4 +1,4 @@
-"""西湖大学教学系统（AMS）：课表 / 学期周次 / 服务入口（只读）。
+"""西湖大学教学系统（AMS）：课表、选课轮次与受控选课操作。
 
 系统形态（2026-10-28 实测）
 ==========================
@@ -29,9 +29,11 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from datetime import date, timedelta
 from http.cookiejar import Cookie as _Cookie
 from typing import Any
+from urllib.parse import urljoin
 
 from westlake_survival._net import DEFAULT_TIMEOUT
 from westlake_survival.discovery import direct_session
@@ -47,11 +49,19 @@ __all__ = [
     "today",
     "menus",
     "notices",
+    "course_select_turns",
+    "selected_lessons",
+    "course_select_status",
+    "resolve_lesson",
+    "select_course",
+    "drop_course",
 ]
 
 BASE = os.environ.get("WESTLAKE_AMS_BASE", "https://ams.westlake.edu.cn")
 PORTAL = BASE + "/portal-service/api/v1"
 ENTRY = BASE + "/sso/login"
+COURSE_SELECT_API = BASE + "/course-selection-api/api/v1/student/course-select"
+_COURSE_TOKEN_RE = re.compile(r"course-selection/\?token=([A-Za-z0-9._~+/=-]+)")
 
 #: 缓存有效期（秒）：8 小时，覆盖一个工作日的反复调用。
 _TTL = 8 * 3600
@@ -294,3 +304,278 @@ def notices() -> list[dict]:
                 }
             )
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Course-selection API.  This client deliberately has no retry/snipe loop.  A
+# request can refresh the short-lived handoff token once after HTTP 401, then
+# the caller receives the server result unchanged (or a WestlakeError).
+# --------------------------------------------------------------------------- #
+def _course_token(session) -> str:
+    response = session.get(f"{BASE}/student/for-std/course-select", timeout=DEFAULT_TIMEOUT)
+    if response.status_code != 200:
+        raise WestlakeError(f"选课入口返回 HTTP {response.status_code}")
+    match = _COURSE_TOKEN_RE.search(getattr(response, "text", "") or "")
+    if not match:
+        raise WestlakeError("选课入口未返回有效会话令牌")
+    return match.group(1)
+
+
+class _CourseSelectClient:
+    def __init__(self) -> None:
+        self.session = login()
+        self.token = _course_token(self.session)
+        self._refreshed = False
+
+    def request(self, method: str, path: str, *, json_body: dict | None = None) -> Any:
+        url = urljoin(COURSE_SELECT_API.rstrip("/") + "/", path.lstrip("/"))
+        headers = {"Authorization": self.token, "x-user-locale": "zh"}
+        response = self._send(method, url, headers, json_body)
+        if response.status_code == 401 and not self._refreshed:
+            self._refreshed = True
+            self.session = login()
+            self.token = _course_token(self.session)
+            headers = {"Authorization": self.token, "x-user-locale": "zh"}
+            response = self._send(method, url, headers, json_body)
+        if response.status_code != 200:
+            raise WestlakeError(f"选课接口请求返回 HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise WestlakeError("选课接口请求返回非 JSON") from exc
+        if payload.get("result") != 0:
+            message = payload.get("message") or "未知业务错误"
+            raise WestlakeError(f"选课接口业务失败：{message}")
+        return payload.get("data")
+
+    def _send(self, method: str, url: str, headers: dict[str, str], body: dict | None):
+        request = getattr(self.session, "request", None)
+        if request is not None:
+            return request(method, url, headers=headers, json=body, timeout=DEFAULT_TIMEOUT)
+        func = getattr(self.session, method.lower())
+        kwargs = {"headers": headers, "timeout": DEFAULT_TIMEOUT}
+        if body is not None:
+            kwargs["json"] = body
+        return func(url, **kwargs)
+
+
+def _first_student(client: _CourseSelectClient, student_id: int | str | None) -> int | str:
+    if student_id is not None:
+        return student_id
+    students = client.request("GET", "/students") or []
+    if not students:
+        raise WestlakeError("AMS 未找到可用学生身份")
+    return students[0]
+
+
+def _turn_key(turn: dict) -> Any:
+    return turn.get("id", turn.get("turnId", turn.get("assoc")))
+
+
+def _pick_turn(client: _CourseSelectClient, turn_id: int | str | None, student_id: int | str) -> Any:
+    if turn_id is not None:
+        return turn_id
+    turns = course_select_turns(student_id=student_id, _client=client)
+    eligible = [t for t in turns if bool(t.get("allowEnter"))]
+    if not eligible:
+        raise WestlakeError("AMS 未找到允许进入的选课轮次")
+    value = _turn_key(eligible[0])
+    if value is None:
+        raise WestlakeError("AMS 选课轮次缺少 turnId")
+    return value
+
+
+def course_select_turns(
+    student_id: int | str | None = None,
+    biz_type_id: int | str | None = None,
+    *,
+    _client: _CourseSelectClient | None = None,
+) -> list[dict]:
+    """列出本人可见的选课轮次。"""
+    client = _client or _CourseSelectClient()
+    sid = _first_student(client, student_id)
+    path = f"/open-turns/{sid}" if biz_type_id is None else f"/open-turns/{biz_type_id}/{sid}"
+    data = client.request("GET", path) or []
+    return data if isinstance(data, list) else []
+
+
+def selected_lessons(
+    turn_id: int | str | None = None,
+    student_id: int | str | None = None,
+    *,
+    _client: _CourseSelectClient | None = None,
+) -> list[dict]:
+    """返回指定轮次已选课程，缺省轮次自动选择可进入轮次。"""
+    client = _client or _CourseSelectClient()
+    sid = _first_student(client, student_id)
+    tid = _pick_turn(client, turn_id, sid)
+    data = client.request("GET", f"/selected-lessons/{tid}/{sid}") or []
+    return data if isinstance(data, list) else []
+
+
+def course_select_status(
+    turn_id: int | str | None = None,
+    student_id: int | str | None = None,
+    *,
+    _client: _CourseSelectClient | None = None,
+) -> dict:
+    """返回选课轮次的学分上限与已选学分。"""
+    client = _client or _CourseSelectClient()
+    sid = _first_student(client, student_id)
+    tid = _pick_turn(client, turn_id, sid)
+    data = client.request("GET", f"/status/{tid}/{sid}") or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _lesson_matches(item: dict, ref: str) -> bool:
+    value = ref.strip().lower()
+    return any(str(item.get(key, "")).strip().lower() == value for key in (
+        "code", "lessonCode", "teachingClassCode", "courseCode", "name", "courseName"
+    ))
+
+
+def resolve_lesson(
+    lesson_ref: int | str,
+    turn_id: int | str | None = None,
+    student_id: int | str | None = None,
+    *,
+    _client: _CourseSelectClient | None = None,
+) -> dict:
+    """将课程节次 ID、数字字符串或教学班代码解析为课程元数据。"""
+    if isinstance(lesson_ref, int) or (isinstance(lesson_ref, str) and lesson_ref.strip().isdigit()):
+        return {"id": int(lesson_ref), "schedule_group_id": None}
+    client = _client or _CourseSelectClient()
+    ref = str(lesson_ref).strip()
+    if not ref:
+        raise WestlakeError("课程节次不能为空")
+    sid = _first_student(client, student_id)
+    tid = _pick_turn(client, turn_id, sid)
+    query = client.request(
+        "POST", f"/query-lesson/{sid}/{tid}",
+        json_body={"turnId": tid, "studentId": sid, "lessonNameOrCode": ref, "pageNo": 1, "pageSize": 50},
+    ) or {}
+    lessons = query.get("lessons", []) if isinstance(query, dict) else []
+    candidates = [item for item in lessons if isinstance(item, dict)]
+    if not candidates:
+        candidates = [item for item in selected_lessons(tid, sid, _client=client) if isinstance(item, dict)]
+    if not candidates:
+        candidates = [item for item in (client.request("GET", f"/simplest-lessons/{tid}") or []) if isinstance(item, dict)]
+    match = next((item for item in candidates if _lesson_matches(item, ref)), None)
+    if match is None and len(candidates) == 1:
+        match = candidates[0]
+    if match is None:
+        raise WestlakeError(f"未找到课程节次 {ref}")
+    result = dict(match)
+    lesson_id = result.get("id", result.get("lessonId"))
+    if lesson_id is None:
+        raise WestlakeError(f"课程节次 {ref} 缺少 lessonId")
+    result["id"] = lesson_id
+    groups = result.get("scheduleGroups") or []
+    if len(groups) == 1 and isinstance(groups[0], dict):
+        result["schedule_group_id"] = groups[0].get("id")
+    else:
+        result.setdefault("schedule_group_id", None)
+    return result
+
+
+def _poll(client: _CourseSelectClient, path: str, *, attempts: int, interval: float) -> dict:
+    for attempt in range(attempts):
+        data = client.request("GET", path)
+        if data:
+            return data if isinstance(data, dict) else {"data": data}
+        if attempt + 1 < attempts:
+            time.sleep(interval)
+    raise WestlakeError("AMS 选课请求轮询超时")
+
+
+def _predicate_error(data: dict, lesson_id: Any, *, drop: bool = False) -> str | None:
+    result = data.get("result") or {}
+    item = result.get(str(lesson_id)) if isinstance(result, dict) else None
+    if not item:
+        return None
+    if isinstance(item, dict):
+        text = item.get("text") or ""
+        if drop and item.get("textZh") == "CONFIRM_MIDTERM_RETAKE":
+            return "CONFIRM_MIDTERM_RETAKE"
+        if text == "ATTEND" and not drop:
+            return "ATTEND"
+        raise WestlakeError(item.get("textZh") or item.get("textEn") or text or "选课预检未通过")
+    raise WestlakeError(str(item))
+
+
+def select_course(
+    lesson_ref: int | str,
+    *,
+    turn_id: int | str | None = None,
+    virtual_cost: int = 0,
+    schedule_group_id: int | str | None = None,
+    course_pack_id: int | str | None = None,
+    need_attend: bool | None = None,
+    student_id: int | str | None = None,
+    check_only: bool = False,
+) -> dict:
+    """单次执行选课预检，并按需提交一次选课请求。"""
+    client = _CourseSelectClient()
+    sid = _first_student(client, student_id)
+    tid = _pick_turn(client, turn_id, sid)
+    lesson = resolve_lesson(lesson_ref, tid, sid, _client=client)
+    lesson_id = lesson["id"]
+    group_id = schedule_group_id if schedule_group_id is not None else lesson.get("schedule_group_id")
+    body = {
+        "studentAssoc": sid, "courseSelectTurnAssoc": tid,
+        "requestMiddleDtos": [{"lessonAssoc": lesson_id, "virtualCost": virtual_cost,
+                                "scheduleGroupAssoc": group_id, "courseSubstitutePoolAssoc": None,
+                                "substitutedCourseAssoc": None}],
+        "coursePackAssoc": course_pack_id,
+    }
+    predicate_id = client.request("POST", "/add-predicate", json_body=body)
+    predicate = _poll(client, f"/predicate-response/{sid}/{predicate_id}", attempts=15, interval=0.5)
+    if check_only:
+        return predicate
+    marker = _predicate_error(predicate, lesson_id)
+    if marker == "ATTEND" and need_attend is None:
+        raise WestlakeError("选课存在时间冲突，请明确传入 need_attend")
+    if need_attend is not None:
+        body["requestMiddleDtos"][0]["needAttend"] = need_attend
+    request_id = client.request("POST", "/add-request", json_body=body)
+    result = _poll(client, f"/add-drop-response/{sid}/{request_id}", attempts=15, interval=1.0)
+    if result.get("success") is False:
+        error = result.get("errorMessage") or {}
+        raise WestlakeError(error.get("textZh") or error.get("textEn") or error.get("text") or "选课请求未成功")
+    return result
+
+
+def drop_course(
+    lesson_ref: int | str,
+    *,
+    turn_id: int | str | None = None,
+    course_pack_id: int | str | None = None,
+    confirm_midterm_retake: bool = False,
+    student_id: int | str | None = None,
+    check_only: bool = False,
+) -> dict:
+    """单次执行退课预检，并按需提交一次退课请求。"""
+    client = _CourseSelectClient()
+    sid = _first_student(client, student_id)
+    tid = _pick_turn(client, turn_id, sid)
+    lesson = resolve_lesson(lesson_ref, tid, sid, _client=client)
+    lesson_id = lesson["id"]
+    predicate_id = client.request("POST", "/drop-predicate", json_body={
+        "studentAssoc": sid, "courseSelectTurnAssoc": tid, "lessonAssocSet": [lesson_id],
+    })
+    predicate = _poll(client, f"/predicate-response/{sid}/{predicate_id}", attempts=15, interval=0.5)
+    if check_only:
+        return predicate
+    marker = _predicate_error(predicate, lesson_id, drop=True)
+    if marker == "CONFIRM_MIDTERM_RETAKE" and not confirm_midterm_retake:
+        raise WestlakeError("退课涉及期中重修，请明确传入 confirm_midterm_retake")
+    body = {
+        "studentAssoc": sid, "courseSelectTurnAssoc": tid, "lessonAssocs": [lesson_id],
+        "coursePackAssoc": course_pack_id, "confirmMidtermRetake": bool(confirm_midterm_retake),
+    }
+    request_id = client.request("POST", "/drop-request", json_body=body)
+    result = _poll(client, f"/add-drop-response/{sid}/{request_id}", attempts=15, interval=1.0)
+    if result.get("success") is False:
+        error = result.get("errorMessage") or {}
+        raise WestlakeError(error.get("textZh") or error.get("textEn") or error.get("text") or "退课请求未成功")
+    return result

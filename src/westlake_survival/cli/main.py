@@ -2007,9 +2007,9 @@ def sis_ical(
 # --------------------------------------------------------------------------- #
 # ams —— 教学系统（西湖大学 AMS，IAM 统一认证）
 # --------------------------------------------------------------------------- #
-@click.group(name="ams", help="教学系统（AMS）：课表 / 学期周次 / 学籍与选课入口。")
+@click.group(name="ams", help="教学系统（AMS）：课表 / 选课轮次 / 已选课程与受控选课。")
 def ams_cmd() -> None:
-    """西湖大学教学系统（ams.westlake.edu.cn），全部只读。"""
+    """西湖大学教学系统（ams.westlake.edu.cn），查询与受控选课操作。"""
 
 
 def _echo_ams_schedule(rows: list[dict]) -> None:
@@ -2124,6 +2124,141 @@ def ams_login() -> None:
 
     ams.login(force=True)
     click.secho("教学系统会话已建立（缓存 8 小时）。", fg="green")
+
+
+@ams_cmd.command(name="turns")
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON。")
+@_handle_errors
+def ams_turns(as_json: bool) -> None:
+    """列出当前可见的选课轮次。"""
+    from westlake_survival import ams
+
+    rows = ams.course_select_turns()
+    if as_json:
+        click.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        click.echo("暂无开放选课轮次。")
+        return
+    _print_table(
+        [(_turn.get("id", _turn.get("turnId", "—")), _turn.get("semester", "—"),
+          "可进入" if _turn.get("allowEnter") else "不可进入", _turn.get("notPinnedName", "—"))
+         for _turn in rows],
+        ("轮次", "学期", "状态", "名称"),
+    )
+
+
+@ams_cmd.command(name="selected")
+@click.option("--turn", "turn_id", type=int, default=None, help="选课轮次 ID。")
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON。")
+@_handle_errors
+def ams_selected(turn_id: int | None, as_json: bool) -> None:
+    """列出已选课程。"""
+    from westlake_survival import ams
+
+    rows = ams.selected_lessons(turn_id=turn_id)
+    if as_json:
+        click.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    _print_table(
+        [(row.get("id", "—"), row.get("lessonCode") or row.get("code") or "—",
+          row.get("courseName") or row.get("courseCode") or "—") for row in rows],
+        ("节次", "教学班", "课程"),
+    )
+
+
+@ams_cmd.command(name="select")
+@click.argument("lesson")
+@click.option("--turn", "turn_id", type=int, default=None, help="选课轮次 ID。")
+@click.option("--virtual-cost", type=int, default=0, show_default=True)
+@click.option("--schedule-group", "schedule_group_id", type=int, default=None)
+@click.option("--course-pack", "course_pack_id", type=int, default=None)
+@click.option("--need-attend/--no-need-attend", default=None, help="时间冲突时是否确认参加。")
+@click.option("--dry-run", is_flag=True, help="只生成 Action Card，不提交请求。")
+@click.option("--ticket", default=None, help="Action Card 一次性 Ticket。")
+@click.option("--yes", "skip_confirm", is_flag=True, help="确认执行。")
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON。")
+@_handle_errors
+def ams_select(
+    lesson: str,
+    turn_id: int | None,
+    virtual_cost: int,
+    schedule_group_id: int | None,
+    course_pack_id: int | None,
+    need_attend: bool | None,
+    dry_run: bool,
+    ticket: str | None,
+    skip_confirm: bool,
+    as_json: bool,
+) -> None:
+    """受控提交一次选课请求（无自动抢课或狙击重试）。"""
+    from westlake_survival.consequence import gate_cli
+
+    target = f"AMS 教学班 {lesson}"
+    payload = {
+        "lesson": lesson, "turn_id": turn_id, "virtual_cost": virtual_cost,
+        "schedule_group_id": schedule_group_id, "course_pack_id": course_pack_id,
+        "need_attend": need_attend,
+    }
+    gate_cli("ams.select", confirmed=skip_confirm, dry_run=dry_run, ticket=ticket,
+             target=target, payload=payload, as_json=as_json)
+    if dry_run:
+        return
+    from westlake_survival import ams
+
+    result = ams.select_course(
+        lesson, turn_id=turn_id, virtual_cost=virtual_cost,
+        schedule_group_id=schedule_group_id, course_pack_id=course_pack_id,
+        need_attend=need_attend,
+    )
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        click.secho("选课请求已提交。", fg="green")
+
+
+@ams_cmd.command(name="drop")
+@click.argument("lesson")
+@click.option("--turn", "turn_id", type=int, default=None, help="选课轮次 ID。")
+@click.option("--course-pack", "course_pack_id", type=int, default=None)
+@click.option("--confirm-midterm", is_flag=True, help="确认期中重修相关退课提示。")
+@click.option("--dry-run", is_flag=True, help="只生成 Action Card，不提交请求。")
+@click.option("--ticket", default=None, help="Action Card 一次性 Ticket。")
+@click.option("--yes", "skip_confirm", is_flag=True, help="确认执行。")
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON。")
+@_handle_errors
+def ams_drop(
+    lesson: str,
+    turn_id: int | None,
+    course_pack_id: int | None,
+    confirm_midterm: bool,
+    dry_run: bool,
+    ticket: str | None,
+    skip_confirm: bool,
+    as_json: bool,
+) -> None:
+    """受控提交一次退课请求（无自动抢课或狙击重试）。"""
+    from westlake_survival.consequence import gate_cli
+
+    target = f"AMS 教学班 {lesson}"
+    payload = {
+        "lesson": lesson, "turn_id": turn_id, "course_pack_id": course_pack_id,
+        "confirm_midterm_retake": confirm_midterm,
+    }
+    gate_cli("ams.drop", confirmed=skip_confirm, dry_run=dry_run, ticket=ticket,
+             target=target, payload=payload, as_json=as_json)
+    if dry_run:
+        return
+    from westlake_survival import ams
+
+    result = ams.drop_course(
+        lesson, turn_id=turn_id, course_pack_id=course_pack_id,
+        confirm_midterm_retake=confirm_midterm,
+    )
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        click.secho("退课请求已提交。", fg="green")
 
 
 # --------------------------------------------------------------------------- #

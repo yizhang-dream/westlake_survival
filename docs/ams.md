@@ -27,7 +27,7 @@ GET https://ams.westlake.edu.cn/sso/login   → 302 iam.westlake.edu.cn/ac/#/ind
 8 小时有效；每次先用 `/portal-service/api/v1/home/index` 验活，失效才重新登录——
 避免每次都去 IAM 过一遍密码（验证码风控与锁号风险）。
 
-## 已接的只读接口
+## 已接的查询接口
 
 | 能力 | 接口 | 说明 |
 | --- | --- | --- |
@@ -47,6 +47,22 @@ westlake ams schedule        # 本周课程（--start/--end 指定区间，--jso
 westlake ams menus           # 学籍 / 导师 / 选课 / 我的课表 入口链接
 westlake ams notices         # 通知
 westlake ams login           # 强制重登（缓存会话失效时）
+westlake ams turns           # 开放选课轮次
+westlake ams selected        # 当前已选课程
+```
+
+## 受控选课与退课
+
+`ams select <LESSON>` 与 `ams drop <LESSON>` 使用课程选择 API 的单次预检与
+异步结果轮询。它们先解析教学班、执行 predicate 检查，再至多提交一次请求，
+不会自动抢课、狙击或在名额不足时循环重试。写操作必须经过 Action Card
+确认门，可先运行 `--dry-run --json` 获取一次性 Ticket，再用完全相同的参数
+加 `--ticket <ticket>` 执行，也可在已获授权时使用 `--yes`。
+
+```bash
+westlake ams select 2620_EST3000_0001 --turn 123 --dry-run --json
+westlake ams select 2620_EST3000_0001 --turn 123 --ticket <ticket> --json
+westlake ams drop 2620_EST3000_0001 --turn 123 --dry-run
 ```
 
 WebUI：导航「教学」→ `/ams`，一页给出学期周次、今天与本周课程、服务入口、通知；
@@ -54,7 +70,7 @@ WebUI：导航「教学」→ `/ams`，一页给出学期周次、今天与本�
 
 ## 边界
 
-- **只读**：本模块只取课表/周次/菜单/通知。选课、学籍修改等写操作一律不做，页面上给的是跳转到系统的链接。
+- 选课与退课是高风险写操作，只执行单次、经过 Action Card 的请求。模块不做自动抢课、狙击或循环重试。
 - 未接：成绩、考试、选课余量（都在 `/student/for-std/*` 子系统里，需要各自探接口）。
 - 个人数据：课表与姓名属个人信息，输出到第三方前应脱敏；本仓库文档不记录任何人的真实课表。
 

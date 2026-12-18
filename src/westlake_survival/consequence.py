@@ -22,6 +22,7 @@
 - ``canvas.upload``: 上传文件至 Canvas 个人文件云盘
 - ``canvas.dismiss_todo``: 忽略/归档 Canvas 个人待办事项
 - ``calendar.export``: 导出融合时空行动流/日历到本地 .ics 文件
+- ``ams.select`` / ``ams.drop``: 单次受控选课或退课（不自动抢课、不狙击重试）
 """
 from __future__ import annotations
 
@@ -161,6 +162,20 @@ CONSEQUENCES: dict[str, Consequence] = {
         "将融合多源（课表、DDL、预约）日程导出并写入本地 .ics 日历文件",
         "将覆盖目标文件路径（若已存在），支持直接导入 Apple Calendar / Outlook / 手机日历",
         Severity.LOW,
+        irreversible=False,
+    ),
+    "ams.select": Consequence(
+        "ams.select",
+        "在 AMS 当前选课轮次提交一次指定教学班的选课请求",
+        "会改变本人课程注册状态；仅执行单次受控请求，不自动抢课或狙击重试",
+        Severity.HIGH,
+        irreversible=False,
+    ),
+    "ams.drop": Consequence(
+        "ams.drop",
+        "在 AMS 当前选课轮次提交一次指定教学班的退课请求",
+        "会立即移除本人课程注册；仅执行单次受控请求，不自动抢课或狙击重试",
+        Severity.HIGH,
         irreversible=False,
     ),
 }

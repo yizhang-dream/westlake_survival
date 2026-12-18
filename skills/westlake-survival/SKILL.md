@@ -26,7 +26,8 @@ metadata:
 | :--- | :--- | :---: | :--- |
 | **今日日程与行动流** | `timeline [--offline] [--json]` / `timeline list [--json]` / `timeline add|done|delete` | ✓ | 合并当天课表、Canvas 截止、预约、班车与备忘，去重平行教室并检查时间冲突 |
 | **课表与考试** | `sis schedule` / `sis grid` / `sis exams` | — | SIS 本科生教务课表、周网格冲突图与考试日程 |
-| **教学系统课表** | `ams schedule` / `ams status` | — | 新版教学系统 AMS 课表（研究生/部分本科）与当前教学周 |
+| **教学系统课表与选课** | `ams schedule` / `ams status` / `ams turns` / `ams selected` | — | 新版教学系统 AMS 课表、当前教学周、开放轮次与已选课程 |
+| **受控选课与退课** | `ams select <LESSON>` / `ams drop <LESSON>` | — | **高风险写操作**：必须经过 Action Card；单次请求，不自动抢课或狙击重试 |
 | **Canvas 作业与截止** | `canvas deadlines` / `canvas todo` | — | 在修课程作业、测验倒计时与个人待办事项列表 |
 | **作业详情与评分细则** | `canvas assignment-info --course <名> --assignment <名>` | — | 查看具体作业题目说明、附件下载链接与 Rubric 评分标准 |
 | **Canvas 课程与文件** | `canvas courses [--past|--all]` / `canvas files --course <名>` | — | 获取在修与过往结课课程 ID、讲义课件与资料列表 |
@@ -77,6 +78,8 @@ metadata:
 | `lib renew <图书条形码>` | 延长借阅还书期限（通常每本限 1 次） | 核对图书条码与到期时间 |
 | `calendar export [-o schedule.ics]` | 导出课表至本地 .ics 文件 | 确认导出文件名 |
 | `timeline add <内容>` / `timeline done <ID>` / `timeline delete <ID>` | 新增、完成或删除本地个人备忘 | 核对内容、日期与备忘 ID |
+| `ams select <教学班>` | 提交一次 AMS 选课请求 | 核对教学班、轮次与时间冲突确认；不自动抢课 |
+| `ams drop <教学班>` | 提交一次 AMS 退课请求 | 核对教学班与期中重修确认；不自动重试 |
 
 ### 写操作执行闭环
 1. Agent 第一次调用写命令时，加 `--dry-run`（例如 `westlake lib renew 123456 --dry-run`）；
